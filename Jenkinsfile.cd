@@ -1,0 +1,68 @@
+pipeline {
+  agent any
+  options { timestamps() }
+  environment {
+    CI = 'true'
+    DOCKERHUB_REPO = 'YOUR_DH_ID/hello-jenkins-node'
+    DEPLOY_HOST    = 'EC2_PUBLIC_IP_OR_DNS'
+    DEPLOY_USER    = 'ubuntu'
+  }
+  stages {
+    stage('Checkout') { steps { checkout scm } }
+
+    stage('Test (Docker agent)') {
+      agent { docker { image 'node:20-alpine' } }
+      steps {
+        sh 'npm ci && npm test'
+      }
+    }
+
+    stage('Docker Build & Push') {
+      when { expression { fileExists('Dockerfile') } }
+      environment {
+        DOCKERHUB_USERNAME = credentials('dockerhub-username')
+        DOCKERHUB_TOKEN    = credentials('dockerhub-token')
+      }
+      steps {
+        script {
+          def tag = "${env.BUILD_NUMBER}"
+          def image = "${env.DOCKERHUB_REPO}:${tag}"
+          sh """
+            docker build -t ${image} .
+            echo "${DOCKERHUB_TOKEN}" | docker login -u "${DOCKERHUB_USERNAME}" --password-stdin
+            docker push ${image}
+            docker tag ${image} ${env.DOCKERHUB_REPO}:latest
+            docker push ${env.DOCKERHUB_REPO}:latest
+          """
+          env.DEPLOY_TAG = tag
+        }
+      }
+    }
+
+    stage('Deploy (SSH + Compose)') {
+      steps {
+        sshagent(credentials: ['ec2-ssh-key']) {
+          sh """
+            ssh -o StrictHostKeyChecking=no ${DEPLOY_USER}@${DEPLOY_HOST} \              "docker login -u ${DOCKERHUB_USERNAME} -p ${DOCKERHUB_TOKEN} && \               mkdir -p ~/apps/hello-jenkins-node && \               test -f ~/apps/hello-jenkins-node/docker-compose.yml || printf '%s\n' \'services:
+  web:
+    image: ${DOCKERHUB_REPO}:\${TAG:-latest}
+    ports:
+      - \"80:3000\"
+    restart: unless-stopped' > ~/apps/hello-jenkins-node/docker-compose.yml && \               cd ~/apps/hello-jenkins-node && \               export TAG='${DEPLOY_TAG}' && \               docker compose pull && \               docker compose up -d && \               docker image prune -f"
+          """
+        }
+      }
+    }
+
+    stage('Health Check') {
+      steps {
+        sh "curl -sSf http://${DEPLOY_HOST}/ | tee health.json || true"
+      }
+    }
+  }
+
+  post {
+    success { echo "Build #${env.BUILD_NUMBER} 성공: 태그 ${env.DEPLOY_TAG} 배포 완료" }
+    failure { echo "파이프라인 실패. 콘솔 로그 확인 필요." }
+  }
+}
